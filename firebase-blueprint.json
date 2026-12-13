@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Hồ sơ tài khoản khách hàng Helix Shop trên Cloud Firestore",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "savedPassword": { "type": "string", "maxLength": 128 },
+        "balance": { "type": "number" },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "banStatus": { "type": "string", "enum": ["active", "temp_1d", "permanent"] },
+        "banUntil": { "type": "string", "maxLength": 64 },
+        "banReason": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "balance", "role", "banStatus", "createdAt"]
+    },
+    "ProductItem": {
+      "title": "ProductItem",
+      "description": "Sản phẩm tài khoản Blox Fruits, Roblox, Trái vĩnh viễn, Gamepass và Dịch vụ cày thuê",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "category": {
+          "type": "string",
+          "enum": [
+            "acc-tu-chon",
+            "acc-random",
+            "tui-mu",
+            "acc-roblox-random",
+            "trai-vinh-vien",
+            "gamepass",
+            "cay-thue"
+          ]
+        },
+        "categoryLabel": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "game": { "type": "string", "enum": ["Blox Fruits", "Roblox"] },
+        "specs": { "type": "string", "maxLength": 400 },
+        "price": { "type": "number" },
+        "originalPrice": { "type": "number" },
+        "usesAccountPool": { "type": "boolean" },
+        "accountPool": { "type": "array" },
+        "manualStock": { "type": "number" },
+        "stock": { "type": "number" },
+        "image": { "type": "string", "maxLength": 500 },
+        "isService": { "type": "boolean" },
+        "fruitOptions": { "type": "array" },
+        "deliveryNote": { "type": "string", "maxLength": 500 }
+      },
+      "required": [
+        "id",
+        "title",
+        "category",
+        "categoryLabel",
+        "game",
+        "specs",
+        "price",
+        "usesAccountPool",
+        "accountPool",
+        "manualStock",
+        "stock",
+        "image",
+        "isService",
+        "deliveryNote"
+      ]
+    },
+    "OrderRecord": {
+      "title": "OrderRecord",
+      "description": "Đơn hàng mua tài khoản hoặc dịch vụ game Blox Fruits",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productTitle": { "type": "string", "minLength": 1, "maxLength": 260 },
+        "category": { "type": "string", "maxLength": 40 },
+        "orderType": { "type": "string", "enum": ["account", "service"] },
+        "price": { "type": "number" },
+        "quantity": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["completed", "processing"] },
+        "deliveredData": { "type": "string", "maxLength": 600 },
+        "serviceInput": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "productId",
+        "productTitle",
+        "category",
+        "orderType",
+        "price",
+        "quantity",
+        "totalAmount",
+        "status",
+        "deliveredData",
+        "createdAt"
+      ]
+    },
+    "BalanceLog": {
+      "title": "BalanceLog",
+      "description": "Nhật ký biến động số dư ví người dùng",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["topup", "purchase", "admin_adjust"] },
+        "amount": { "type": "number" },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "description": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "type", "amount", "balanceBefore", "balanceAfter", "description", "createdAt"]
+    },
+    "TopupRequest": {
+      "title": "TopupRequest",
+      "description": "Yêu cầu nạp tiền qua Zalo hoặc thẻ cào",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "method": { "type": "string", "enum": ["zalo", "card"] },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "transferCode": { "type": "string", "maxLength": 40 },
+        "note": { "type": "string", "maxLength": 300 },
+        "telco": { "type": "string", "maxLength": 40 },
+        "cardSerial": { "type": "string", "maxLength": 60 },
+        "cardPin": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "method", "amount", "status", "createdAt"]
+    },
+    "CatalogMeta": {
+      "title": "CatalogMeta",
+      "description": "Cờ đánh dấu khởi tạo danh mục một lần trên Firestore",
+      "type": "object",
+      "properties": {
+        "seeded": { "type": "boolean" },
+        "seededAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["seeded"]
+    }
+  },
+  "firestore": {
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Hồ sơ người dùng, số dư và trạng thái khóa tài khoản"
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/ProductItem" },
+      "description": "Danh mục sản phẩm, gói acc 1-1 và dịch vụ Blox Fruits / Roblox"
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/OrderRecord" },
+      "description": "Lịch sử đơn hàng mua acc và dịch vụ"
+    },
+    "/balance_logs/{logId}": {
+      "schema": { "$ref": "#/entities/BalanceLog" },
+      "description": "Lịch sử biến động số dư người dùng"
+    },
+    "/topups/{topupId}": {
+      "schema": { "$ref": "#/entities/TopupRequest" },
+      "description": "Danh sách yêu cầu nạp tiền chờ duyệt"
+    },
+    "/app_meta/{metaId}": {
+      "schema": { "$ref": "#/entities/CatalogMeta" },
+      "description": "Siêu dữ liệu khởi tạo danh mục"
+    }
+  }
+}

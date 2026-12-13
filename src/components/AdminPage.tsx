@@ -22,10 +22,12 @@ import {
   X,
 } from 'lucide-react';
 import { CATEGORY_IMAGES, DEFAULT_PERM_FRUIT_OPTIONS } from '../data/catalog';
+import { isFirebaseConfigured } from '../firebaseConfig';
 import {
   adminAdjustUserBalance,
   adminDeleteProduct,
   adminHandleTopup,
+  adminSeedCatalogToFirestore,
   adminSetUserBan,
   adminUpsertProduct,
   DEV_OWNER_UID,
@@ -154,8 +156,24 @@ export function AdminPage({
   const [busyUid, setBusyUid] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const canAccessFirestoreAdmin =
+    !isFirebaseConfigured ||
+    Boolean(
+      currentUser &&
+        (currentUser.role === 'admin' ||
+          currentUser.email.toLowerCase() === 'lucasdadenin3@gmail.com'),
+    );
+
   useEffect(() => {
-    if (!isDev) return;
+    if (!isDev || !canAccessFirestoreAdmin) {
+      setUsers([]);
+      setTopups([]);
+      setOrders([]);
+      return;
+    }
+    if (isFirebaseConfigured) {
+      void adminSeedCatalogToFirestore().catch(() => {});
+    }
     const unsubUsers = subscribeAllUsers(setUsers);
     const unsubTopups = subscribeAllTopups(setTopups);
     const unsubOrders = subscribeAllOrders(setOrders);
@@ -164,7 +182,7 @@ export function AdminPage({
       unsubTopups();
       unsubOrders();
     };
-  }, [isDev]);
+  }, [isDev, canAccessFirestoreAdmin]);
 
   if (!isDev) {
     return (
@@ -385,6 +403,18 @@ export function AdminPage({
           Thoát chế độ Dev
         </button>
       </div>
+
+      {!canAccessFirestoreAdmin && (
+        <div
+          role="alert"
+          className="p-4 bg-amber-500/10 border border-amber-500/30 rounded-xl flex items-start gap-3 text-xs sm:text-sm text-amber-200"
+        >
+          <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" aria-hidden="true" />
+          <p>
+            Cloud Firestore đã được kích hoạt bảo mật. Vui lòng đăng nhập bằng tài khoản quản trị viên (<code className="font-mono text-white">lucasdadenin3@gmail.com</code> hoặc tài khoản có quyền admin trong Firestore) để đồng bộ danh sách người dùng, duyệt nạp và cập nhật kho lên máy chủ.
+          </p>
+        </div>
+      )}
 
       {/* Navigation Tabs */}
       <div

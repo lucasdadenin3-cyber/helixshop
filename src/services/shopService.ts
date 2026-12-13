@@ -12,6 +12,8 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
+  limit,
   onSnapshot,
   orderBy,
   query,
@@ -22,7 +24,13 @@ import {
   where,
 } from 'firebase/firestore';
 import { INITIAL_CATALOG } from '../data/catalog';
-import { auth, db, isFirebaseConfigured } from '../firebaseConfig';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  isFirebaseConfigured,
+  OperationType,
+} from '../firebaseConfig';
 import type {
   BalanceLog,
   OrderRecord,
@@ -102,18 +110,40 @@ function writeStorage<T>(key: string, value: T): void {
 function normalizeProduct(item: ProductItem): ProductItem {
   const pool = Array.isArray(item.accountPool) ? item.accountPool : [];
   const manualStock = Number.isFinite(item.manualStock) ? Math.max(0, Math.floor(item.manualStock)) : 0;
-  return {
-    ...item,
+  const normalized: ProductItem = {
+    id: item.id,
+    title: item.title,
+    category: item.category,
+    categoryLabel: item.categoryLabel,
     game: item.game === 'Roblox' || item.category === 'acc-roblox-random' ? 'Roblox' : 'Blox Fruits',
+    specs: item.specs,
+    price: item.price,
+    usesAccountPool: item.usesAccountPool,
     accountPool: pool,
     manualStock,
-    fruitOptions: Array.isArray(item.fruitOptions) ? item.fruitOptions : undefined,
     stock: computeEffectiveStock({
       usesAccountPool: item.usesAccountPool,
       accountPool: pool,
       manualStock,
     }),
+    image: item.image,
+    isService: item.isService,
+    deliveryNote: item.deliveryNote,
   };
+  if (typeof item.originalPrice === 'number' && Number.isFinite(item.originalPrice)) {
+    normalized.originalPrice = item.originalPrice;
+  }
+  if (Array.isArray(item.fruitOptions) && item.fruitOptions.length > 0) {
+    normalized.fruitOptions = item.fruitOptions;
+  }
+  return normalized;
+}
+
+function isPermissionDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const code = (err as { code?: string }).code || '';
+  const message = (err as { message?: string }).message || '';
+  return code === 'permission-denied' || message.toLowerCase().includes('missing or insufficient permissions');
 }
 
 function hasLocalSeedFlag(key: string): boolean {
@@ -214,26 +244,12 @@ export function ensureLocalDevOwner(users: UserProfile[]): UserProfile[] {
 
 export function subscribeDevProfile(onDevProfile: (profile: UserProfile) => void): () => void {
   if (isFirebaseConfigured && db) {
-    const devRef = doc(db, 'users', DEV_OWNER_UID);
-    getDoc(devRef)
-      .then((snap) => {
-        if (!snap.exists()) {
-          return setDoc(devRef, {
-            uid: DEV_OWNER_UID,
-            email: 'dev@helixshop.vn',
-            displayName: 'Dev (Bản thân)',
-            balance: 0,
-            role: 'admin',
-            banStatus: 'active',
-            banUntil: null,
-            createdAt: serverTimestamp(),
-          });
-        }
-      })
-      .catch(() => {
-        // Ignore if rules restrict unauthenticated creation
-      });
+    if (!auth?.currentUser) {
+      onDevProfile(createDefaultDevProfile());
+      return () => {};
+    }
 
+    const devRef = doc(db, 'users', DEV_OWNER_UID);
     return onSnapshot(
       devRef,
       (snap) => {
@@ -338,7 +354,9 @@ export function subscribeAuthAndProfile(
           onProfileChange(profile, true);
         },
         (error) => {
-          console.error('Lỗi lắng nghe hồ sơ realtime:', error);
+          if (isPermissionDeniedError(error)) {
+            handleFirestoreError(error, OperationType.GET, `users/${firebaseUser.uid}`);
+          }
           onProfileChange(null, true);
         },
       );
@@ -393,17 +411,25 @@ export async function registerWithEmail(input: {
       await updateProfile(cred.user, { displayName: cleanName });
 
       const userRef = doc(db, 'users', cred.user.uid);
-      await setDoc(userRef, {
-        uid: cred.user.uid,
-        email: cleanEmail,
-        displayName: cleanName,
-        savedPassword: input.password,
-        balance: 0,
-        role: 'user',
-        banStatus: 'active',
-        banUntil: null,
-        createdAt: serverTimestamp(),
-      });
+      const existingSnap = await getDoc(userRef);
+      if (!existingSnap.exists()) {
+        await setDoc(userRef, {
+          uid: cred.user.uid,
+          email: cleanEmail,
+          displayName: cleanName,
+          savedPassword: input.password,
+          balance: 0,
+          role: 'user',
+          banStatus: 'active',
+          banUntil: null,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(userRef, {
+          displayName: cleanName,
+          savedPassword: input.password,
+        });
+      }
 
       return {
         uid: cred.user.uid,
@@ -417,6 +443,9 @@ export async function registerWithEmail(input: {
         createdAt: new Date().toISOString(),
       };
     } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, 'users');
+      }
       const code = (error as { code?: string })?.code || '';
       throw new Error(mapFirebaseAuthError(code));
     }
@@ -529,11 +558,41 @@ export async function logoutUser(): Promise<void> {
 // REALTIME CATALOG SUBSCRIPTION
 // ============================================================================
 
+export async function adminSeedCatalogToFirestore(): Promise<boolean> {
+  if (!isFirebaseConfigured || !db || !auth?.currentUser) return false;
+  try {
+    const metaRef = doc(db, 'app_meta', 'catalog');
+    const metaSnap = await getDoc(metaRef);
+    if (metaSnap.exists() && metaSnap.data()?.seeded === true) {
+      setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
+      return false;
+    }
+
+    const existingSnap = await getDocs(query(collection(db, 'products'), limit(1)));
+    if (!existingSnap.empty) {
+      await setDoc(metaRef, { seeded: true, seededAt: serverTimestamp() }, { merge: true });
+      setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
+      return false;
+    }
+
+    const deletedIds = readStorage<string[]>(LS_FB_DELETED_IDS, []);
+    const items = filterDeletedCatalogFallback(INITIAL_CATALOG, deletedIds).map(normalizeProduct);
+    await Promise.all(items.map((item) => setDoc(doc(db!, 'products', item.id), item)));
+    await setDoc(metaRef, { seeded: true, seededAt: serverTimestamp() });
+    setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
+    return true;
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      handleFirestoreError(err, OperationType.WRITE, 'products');
+    }
+    return false;
+  }
+}
+
 export function subscribeProducts(onProducts: (items: ProductItem[]) => void): () => void {
   if (isFirebaseConfigured && db) {
-    const colRef = collection(db, 'products');
+    const colRef = query(collection(db, 'products'), limit(100));
     const metaRef = doc(db, 'app_meta', 'catalog');
-    let seedAttempted = false;
 
     return onSnapshot(
       colRef,
@@ -559,7 +618,7 @@ export function subscribeProducts(onProducts: (items: ProductItem[]) => void): (
             setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
           }
         } catch {
-          // Ignore permission read error on optional meta doc
+          // Ignore optional meta read issue
         }
 
         if (remoteSeeded) {
@@ -570,24 +629,12 @@ export function subscribeProducts(onProducts: (items: ProductItem[]) => void): (
         const fallbackItems = filterDeletedCatalogFallback(INITIAL_CATALOG, deletedIds).map(
           normalizeProduct,
         );
-
-        if (!seedAttempted) {
-          seedAttempted = true;
-          try {
-            await Promise.all(
-              fallbackItems.map((item) => setDoc(doc(db!, 'products', item.id), item)),
-            );
-            await setDoc(metaRef, { seeded: true, seededAt: serverTimestamp() });
-            setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
-            return;
-          } catch {
-            // Rules may restrict seeding before login; return filtered fallback
-          }
-        }
-
         onProducts(fallbackItems);
       },
-      () => {
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'products');
+        }
         if (hasLocalSeedFlag(LS_FB_PRODUCTS_SEEDED)) {
           onProducts([]);
           return;
@@ -643,105 +690,115 @@ export async function purchaseProductTransaction(input: {
     const orderRef = doc(collection(db, 'orders'));
     const logRef = doc(collection(db, 'balance_logs'));
 
-    return runTransaction(db, async (tx) => {
-      const userSnap = await tx.get(userRef);
-      if (!userSnap.exists()) {
-        throw new Error('Không tìm thấy hồ sơ tài khoản người dùng.');
-      }
-      const userData = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
-      const banCheck = checkUserBanState(userData);
-      if (banCheck.isBanned) {
-        throw new Error(banCheck.message || 'Tài khoản đang bị khóa.');
-      }
-
-      const productSnap = await tx.get(productRef);
-      const currentProduct = productSnap.exists()
-        ? normalizeProduct({ ...(productSnap.data() as ProductItem), id: productSnap.id })
-        : normalizeProduct(product);
-
-      const { unitPrice, displayTitle, chosenFruitName } = resolveOrderPricing(currentProduct);
-      const effectiveStock = computeEffectiveStock(currentProduct);
-      const calc = executePurchaseCalculation({
-        balance: userData.balance,
-        stock: effectiveStock,
-        price: unitPrice,
-        quantity: 1,
-      });
-
-      if (!calc.ok) {
-        throw new Error(calc.message);
-      }
-
-      let deliveredData = '';
-      let nextPool = currentProduct.accountPool;
-      let nextManualStock = currentProduct.manualStock;
-
-      if (currentProduct.usesAccountPool) {
-        const poolRes = consumeAccountFromPool(currentProduct.accountPool);
-        if (!poolRes.ok) {
-          throw new Error(poolRes.message);
+    try {
+      return await runTransaction(db, async (tx) => {
+        const userSnap = await tx.get(userRef);
+        if (!userSnap.exists()) {
+          throw new Error('Không tìm thấy hồ sơ tài khoản người dùng.');
         }
-        deliveredData = poolRes.deliveredAccount;
-        nextPool = poolRes.remainingPool;
-      } else {
-        nextManualStock = Math.max(0, currentProduct.manualStock - 1);
-        deliveredData = chosenFruitName
-          ? `Đơn #${orderRef.id.slice(-6).toUpperCase()} · ${chosenFruitName} · ${serviceInput || 'Đã tiếp nhận'}`
-          : `Đơn ${currentProduct.categoryLabel} #${orderRef.id.slice(-6).toUpperCase()} · ${serviceInput || 'Đã tiếp nhận'}`;
-      }
+        const userData = normalizeUserDoc(userSnap.id, userSnap.data() as Record<string, unknown>);
+        const banCheck = checkUserBanState(userData);
+        if (banCheck.isBanned) {
+          throw new Error(banCheck.message || 'Tài khoản đang bị khóa.');
+        }
 
-      const nextStock = currentProduct.usesAccountPool ? nextPool.length : nextManualStock;
+        const productSnap = await tx.get(productRef);
+        const currentProduct = productSnap.exists()
+          ? normalizeProduct({ ...(productSnap.data() as ProductItem), id: productSnap.id })
+          : normalizeProduct(product);
 
-      tx.update(userRef, { balance: calc.newBalance });
-
-      if (productSnap.exists()) {
-        tx.update(productRef, {
-          accountPool: nextPool,
-          manualStock: nextManualStock,
-          stock: nextStock,
+        const { unitPrice, displayTitle, chosenFruitName } = resolveOrderPricing(currentProduct);
+        const effectiveStock = computeEffectiveStock(currentProduct);
+        const calc = executePurchaseCalculation({
+          balance: userData.balance,
+          stock: effectiveStock,
+          price: unitPrice,
+          quantity: 1,
         });
-      } else {
-        tx.set(productRef, {
-          ...currentProduct,
-          accountPool: nextPool,
-          manualStock: nextManualStock,
-          stock: nextStock,
+
+        if (!calc.ok) {
+          throw new Error(calc.message);
+        }
+
+        let deliveredData = '';
+        let nextPool = currentProduct.accountPool;
+        let nextManualStock = currentProduct.manualStock;
+
+        if (currentProduct.usesAccountPool) {
+          const poolRes = consumeAccountFromPool(currentProduct.accountPool);
+          if (!poolRes.ok) {
+            throw new Error(poolRes.message);
+          }
+          deliveredData = poolRes.deliveredAccount;
+          nextPool = poolRes.remainingPool;
+        } else {
+          nextManualStock = Math.max(0, currentProduct.manualStock - 1);
+          deliveredData = chosenFruitName
+            ? `Đơn #${orderRef.id.slice(-6).toUpperCase()} · ${chosenFruitName} · ${serviceInput || 'Đã tiếp nhận'}`
+            : `Đơn ${currentProduct.categoryLabel} #${orderRef.id.slice(-6).toUpperCase()} · ${serviceInput || 'Đã tiếp nhận'}`;
+        }
+
+        const nextStock = currentProduct.usesAccountPool ? nextPool.length : nextManualStock;
+
+        tx.update(userRef, { balance: calc.newBalance });
+
+        if (productSnap.exists()) {
+          tx.update(productRef, {
+            accountPool: nextPool,
+            manualStock: nextManualStock,
+            stock: nextStock,
+          });
+        } else {
+          tx.set(
+            productRef,
+            normalizeProduct({
+              ...currentProduct,
+              accountPool: nextPool,
+              manualStock: nextManualStock,
+              stock: nextStock,
+            }),
+          );
+        }
+
+        const orderDoc = {
+          userId: user.uid,
+          userEmail: user.email,
+          productId: currentProduct.id,
+          productTitle: displayTitle,
+          category: currentProduct.category,
+          orderType: currentProduct.isService ? ('service' as const) : ('account' as const),
+          price: unitPrice,
+          quantity: 1,
+          totalAmount: calc.totalAmount,
+          status: currentProduct.isService ? ('processing' as const) : ('completed' as const),
+          deliveredData,
+          serviceInput: serviceInput || '',
+          createdAt: serverTimestamp(),
+        };
+
+        tx.set(orderRef, orderDoc);
+        tx.set(logRef, {
+          userId: user.uid,
+          type: 'purchase',
+          amount: -calc.totalAmount,
+          balanceBefore: userData.balance,
+          balanceAfter: calc.newBalance,
+          description: `Thanh toán: ${displayTitle}`,
+          createdAt: serverTimestamp(),
         });
-      }
 
-      const orderDoc = {
-        userId: user.uid,
-        userEmail: user.email,
-        productId: currentProduct.id,
-        productTitle: displayTitle,
-        category: currentProduct.category,
-        orderType: currentProduct.isService ? ('service' as const) : ('account' as const),
-        price: unitPrice,
-        quantity: 1,
-        totalAmount: calc.totalAmount,
-        status: currentProduct.isService ? ('processing' as const) : ('completed' as const),
-        deliveredData,
-        serviceInput: serviceInput || '',
-        createdAt: serverTimestamp(),
-      };
-
-      tx.set(orderRef, orderDoc);
-      tx.set(logRef, {
-        userId: user.uid,
-        type: 'purchase',
-        amount: -calc.totalAmount,
-        balanceBefore: userData.balance,
-        balanceAfter: calc.newBalance,
-        description: `Thanh toán: ${displayTitle}`,
-        createdAt: serverTimestamp(),
+        return {
+          id: orderRef.id,
+          ...orderDoc,
+          createdAt: new Date().toISOString(),
+        } satisfies OrderRecord;
       });
-
-      return {
-        id: orderRef.id,
-        ...orderDoc,
-        createdAt: new Date().toISOString(),
-      } satisfies OrderRecord;
-    });
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, 'orders');
+      }
+      throw error;
+    }
   }
 
   // Local Realtime Transaction
@@ -878,21 +935,28 @@ export async function createTopupRequest(input: {
       createdAt: serverTimestamp(),
     };
 
-    const docRef = await addDoc(collection(db, 'topups'), payload);
-    return {
-      id: docRef.id,
-      userId: input.user.uid,
-      userEmail: input.user.email,
-      method: input.method,
-      amount: input.amount,
-      status: 'pending',
-      transferCode,
-      note: input.note,
-      telco: input.telco,
-      cardSerial: input.cardSerial,
-      cardPin: payload.cardPin || undefined,
-      createdAt: new Date().toISOString(),
-    };
+    try {
+      const docRef = await addDoc(collection(db, 'topups'), payload);
+      return {
+        id: docRef.id,
+        userId: input.user.uid,
+        userEmail: input.user.email,
+        method: input.method,
+        amount: input.amount,
+        status: 'pending',
+        transferCode,
+        note: input.note,
+        telco: input.telco,
+        cardSerial: input.cardSerial,
+        cardPin: payload.cardPin || undefined,
+        createdAt: new Date().toISOString(),
+      };
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.CREATE, 'topups');
+      }
+      throw error;
+    }
   }
 
   const topups = readStorage<TopupRequest[]>(LS_TOPUPS, []);
@@ -925,25 +989,33 @@ export function subscribeUserHistory(
   },
 ): () => void {
   if (isFirebaseConfigured && db) {
+    if (!auth?.currentUser) {
+      callbacks.onOrders([]);
+      callbacks.onLogs([]);
+      callbacks.onTopups([]);
+      return () => {};
+    }
+
     const ordersQ = query(
       collection(db, 'orders'),
       where('userId', '==', uid),
-      orderBy('createdAt', 'desc'),
+      limit(50),
     );
     const logsQ = query(
       collection(db, 'balance_logs'),
       where('userId', '==', uid),
-      orderBy('createdAt', 'desc'),
+      limit(50),
     );
     const topupsQ = query(
       collection(db, 'topups'),
       where('userId', '==', uid),
-      orderBy('createdAt', 'desc'),
+      limit(50),
     );
 
-    const unsubOrders = onSnapshot(ordersQ, (snap) => {
-      callbacks.onOrders(
-        snap.docs.map((d) => {
+    const unsubOrders = onSnapshot(
+      ordersQ,
+      (snap) => {
+        const items: OrderRecord[] = snap.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
@@ -961,13 +1033,21 @@ export function subscribeUserHistory(
             serviceInput: data.serviceInput ? String(data.serviceInput) : undefined,
             createdAt: toIsoString(data.createdAt),
           };
-        }),
-      );
-    });
+        });
+        items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        callbacks.onOrders(items);
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'orders');
+        }
+      },
+    );
 
-    const unsubLogs = onSnapshot(logsQ, (snap) => {
-      callbacks.onLogs(
-        snap.docs.map((d) => {
+    const unsubLogs = onSnapshot(
+      logsQ,
+      (snap) => {
+        const items: BalanceLog[] = snap.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
@@ -979,13 +1059,21 @@ export function subscribeUserHistory(
             description: String(data.description || ''),
             createdAt: toIsoString(data.createdAt),
           };
-        }),
-      );
-    });
+        });
+        items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        callbacks.onLogs(items);
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'balance_logs');
+        }
+      },
+    );
 
-    const unsubTopups = onSnapshot(topupsQ, (snap) => {
-      callbacks.onTopups(
-        snap.docs.map((d) => {
+    const unsubTopups = onSnapshot(
+      topupsQ,
+      (snap) => {
+        const items: TopupRequest[] = snap.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
@@ -1001,9 +1089,16 @@ export function subscribeUserHistory(
             cardPin: data.cardPin ? String(data.cardPin) : undefined,
             createdAt: toIsoString(data.createdAt),
           };
-        }),
-      );
-    });
+        });
+        items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        callbacks.onTopups(items);
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'topups');
+        }
+      },
+    );
 
     return () => {
       unsubOrders();
@@ -1034,10 +1129,22 @@ export function subscribeUserHistory(
 
 export function subscribeAllUsers(onUsers: (users: UserProfile[]) => void): () => void {
   if (isFirebaseConfigured && db) {
-    const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'));
-    return onSnapshot(q, (snap) => {
-      onUsers(snap.docs.map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>)));
-    });
+    if (!auth?.currentUser) {
+      onUsers([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'users'), orderBy('createdAt', 'desc'), limit(100));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onUsers(snap.docs.map((d) => normalizeUserDoc(d.id, d.data() as Record<string, unknown>)));
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'users');
+        }
+      },
+    );
   }
 
   const emit = () => {
@@ -1052,28 +1159,40 @@ export function subscribeAllUsers(onUsers: (users: UserProfile[]) => void): () =
 
 export function subscribeAllTopups(onTopups: (topups: TopupRequest[]) => void): () => void {
   if (isFirebaseConfigured && db) {
-    const q = query(collection(db, 'topups'), orderBy('createdAt', 'desc'));
-    return onSnapshot(q, (snap) => {
-      onTopups(
-        snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            userId: String(data.userId),
-            userEmail: data.userEmail ? String(data.userEmail) : undefined,
-            method: data.method === 'card' ? 'card' : 'zalo',
-            amount: Number(data.amount ?? 0),
-            status: data.status || 'pending',
-            transferCode: data.transferCode ? String(data.transferCode) : undefined,
-            note: data.note ? String(data.note) : undefined,
-            telco: data.telco ? String(data.telco) : undefined,
-            cardSerial: data.cardSerial ? String(data.cardSerial) : undefined,
-            cardPin: data.cardPin ? String(data.cardPin) : undefined,
-            createdAt: toIsoString(data.createdAt),
-          };
-        }),
-      );
-    });
+    if (!auth?.currentUser) {
+      onTopups([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'topups'), orderBy('createdAt', 'desc'), limit(100));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onTopups(
+          snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              userId: String(data.userId),
+              userEmail: data.userEmail ? String(data.userEmail) : undefined,
+              method: data.method === 'card' ? 'card' : 'zalo',
+              amount: Number(data.amount ?? 0),
+              status: data.status || 'pending',
+              transferCode: data.transferCode ? String(data.transferCode) : undefined,
+              note: data.note ? String(data.note) : undefined,
+              telco: data.telco ? String(data.telco) : undefined,
+              cardSerial: data.cardSerial ? String(data.cardSerial) : undefined,
+              cardPin: data.cardPin ? String(data.cardPin) : undefined,
+              createdAt: toIsoString(data.createdAt),
+            };
+          }),
+        );
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'topups');
+        }
+      },
+    );
   }
 
   const emit = () => {
@@ -1088,30 +1207,42 @@ export function subscribeAllTopups(onTopups: (topups: TopupRequest[]) => void): 
 
 export function subscribeAllOrders(onOrders: (orders: OrderRecord[]) => void): () => void {
   if (isFirebaseConfigured && db) {
-    const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'));
-    return onSnapshot(q, (snap) => {
-      onOrders(
-        snap.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            userId: String(data.userId),
-            userEmail: data.userEmail ? String(data.userEmail) : undefined,
-            productId: String(data.productId),
-            productTitle: String(data.productTitle),
-            category: data.category,
-            orderType: data.orderType === 'service' ? 'service' : 'account',
-            price: Number(data.price ?? 0),
-            quantity: Number(data.quantity ?? 1),
-            totalAmount: Number(data.totalAmount ?? 0),
-            status: data.status === 'processing' ? 'processing' : 'completed',
-            deliveredData: String(data.deliveredData || ''),
-            serviceInput: data.serviceInput ? String(data.serviceInput) : undefined,
-            createdAt: toIsoString(data.createdAt),
-          };
-        }),
-      );
-    });
+    if (!auth?.currentUser) {
+      onOrders([]);
+      return () => {};
+    }
+    const q = query(collection(db, 'orders'), orderBy('createdAt', 'desc'), limit(100));
+    return onSnapshot(
+      q,
+      (snap) => {
+        onOrders(
+          snap.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              userId: String(data.userId),
+              userEmail: data.userEmail ? String(data.userEmail) : undefined,
+              productId: String(data.productId),
+              productTitle: String(data.productTitle),
+              category: data.category,
+              orderType: data.orderType === 'service' ? 'service' : 'account',
+              price: Number(data.price ?? 0),
+              quantity: Number(data.quantity ?? 1),
+              totalAmount: Number(data.totalAmount ?? 0),
+              status: data.status === 'processing' ? 'processing' : 'completed',
+              deliveredData: String(data.deliveredData || ''),
+              serviceInput: data.serviceInput ? String(data.serviceInput) : undefined,
+              createdAt: toIsoString(data.createdAt),
+            };
+          }),
+        );
+      },
+      (error) => {
+        if (isPermissionDeniedError(error)) {
+          handleFirestoreError(error, OperationType.LIST, 'orders');
+        }
+      },
+    );
   }
 
   const emit = () => {
@@ -1128,21 +1259,28 @@ export async function adminUpsertProduct(product: ProductItem): Promise<void> {
   const normalized = normalizeProduct(product);
 
   if (isFirebaseConfigured && db) {
-    await setDoc(doc(db, 'products', normalized.id), normalized);
-    setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
-    const deletedIds = readStorage<string[]>(LS_FB_DELETED_IDS, []);
-    if (deletedIds.includes(normalized.id)) {
-      writeStorage(
-        LS_FB_DELETED_IDS,
-        deletedIds.filter((id) => id !== normalized.id),
-      );
-    }
     try {
-      await setDoc(doc(db, 'app_meta', 'catalog'), { seeded: true }, { merge: true });
-    } catch {
-      // Ignore if rules block meta doc
+      await setDoc(doc(db, 'products', normalized.id), normalized);
+      setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
+      const deletedIds = readStorage<string[]>(LS_FB_DELETED_IDS, []);
+      if (deletedIds.includes(normalized.id)) {
+        writeStorage(
+          LS_FB_DELETED_IDS,
+          deletedIds.filter((id) => id !== normalized.id),
+        );
+      }
+      try {
+        await setDoc(doc(db, 'app_meta', 'catalog'), { seeded: true }, { merge: true });
+      } catch {
+        // Ignore if rules block meta doc
+      }
+      return;
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.WRITE, `products/${normalized.id}`);
+      }
+      throw error;
     }
-    return;
   }
 
   setLocalSeedFlag(LS_PRODUCTS_SEEDED);
@@ -1159,18 +1297,25 @@ export async function adminUpsertProduct(product: ProductItem): Promise<void> {
 
 export async function adminDeleteProduct(productId: string): Promise<void> {
   if (isFirebaseConfigured && db) {
-    const deletedIds = readStorage<string[]>(LS_FB_DELETED_IDS, []);
-    if (!deletedIds.includes(productId)) {
-      writeStorage(LS_FB_DELETED_IDS, [...deletedIds, productId]);
-    }
-    setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
     try {
-      await setDoc(doc(db, 'app_meta', 'catalog'), { seeded: true }, { merge: true });
-    } catch {
-      // Ignore if rules block meta doc
+      const deletedIds = readStorage<string[]>(LS_FB_DELETED_IDS, []);
+      if (!deletedIds.includes(productId)) {
+        writeStorage(LS_FB_DELETED_IDS, [...deletedIds, productId]);
+      }
+      setLocalSeedFlag(LS_FB_PRODUCTS_SEEDED);
+      try {
+        await setDoc(doc(db, 'app_meta', 'catalog'), { seeded: true }, { merge: true });
+      } catch {
+        // Ignore if rules block meta doc
+      }
+      await deleteDoc(doc(db, 'products', productId));
+      return;
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.DELETE, `products/${productId}`);
+      }
+      throw error;
     }
-    await deleteDoc(doc(db, 'products', productId));
-    return;
   }
 
   setLocalSeedFlag(LS_PRODUCTS_SEEDED);
@@ -1193,27 +1338,59 @@ export async function adminAdjustUserBalance(input: {
     const userRef = doc(db, 'users', input.uid);
     const logRef = doc(collection(db, 'balance_logs'));
 
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(userRef);
-      if (!snap.exists()) {
-        throw new Error('Không tìm thấy tài khoản người dùng.');
-      }
-      const before = Number(snap.data().balance ?? 0);
-      const after = Math.max(0, before + delta);
-      tx.update(userRef, { balance: after });
-      tx.set(logRef, {
-        userId: input.uid,
-        type: 'admin_adjust',
-        amount: after - before,
-        balanceBefore: before,
-        balanceAfter: after,
-        description:
-          input.reason?.trim() ||
-          (delta > 0 ? 'Quản trị viên cộng tiền' : 'Quản trị viên trừ tiền'),
-        createdAt: serverTimestamp(),
+    try {
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(userRef);
+        if (!snap.exists()) {
+          if (input.uid === DEV_OWNER_UID) {
+            const after = Math.max(0, delta);
+            tx.set(userRef, {
+              uid: DEV_OWNER_UID,
+              email: 'dev@helixshop.vn',
+              displayName: 'Dev (Bản thân)',
+              balance: after,
+              role: 'admin',
+              banStatus: 'active',
+              banUntil: null,
+              createdAt: serverTimestamp(),
+            });
+            tx.set(logRef, {
+              userId: input.uid,
+              type: 'admin_adjust',
+              amount: after,
+              balanceBefore: 0,
+              balanceAfter: after,
+              description:
+                input.reason?.trim() ||
+                (delta > 0 ? 'Quản trị viên cộng tiền' : 'Quản trị viên trừ tiền'),
+              createdAt: serverTimestamp(),
+            });
+            return;
+          }
+          throw new Error('Không tìm thấy tài khoản người dùng.');
+        }
+        const before = Number(snap.data().balance ?? 0);
+        const after = Math.max(0, before + delta);
+        tx.update(userRef, { balance: after });
+        tx.set(logRef, {
+          userId: input.uid,
+          type: 'admin_adjust',
+          amount: after - before,
+          balanceBefore: before,
+          balanceAfter: after,
+          description:
+            input.reason?.trim() ||
+            (delta > 0 ? 'Quản trị viên cộng tiền' : 'Quản trị viên trừ tiền'),
+          createdAt: serverTimestamp(),
+        });
       });
-    });
-    return;
+      return;
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${input.uid}`);
+      }
+      throw error;
+    }
   }
 
   const users = ensureLocalDevOwner(readStorage<UserProfile[]>(LS_USERS, []));
@@ -1256,12 +1433,19 @@ export async function adminSetUserBan(input: {
       : null;
 
   if (isFirebaseConfigured && db) {
-    await updateDoc(doc(db, 'users', input.uid), {
-      banStatus: input.banStatus,
-      banUntil,
-      banReason: input.reason?.trim() || '',
-    });
-    return;
+    try {
+      await updateDoc(doc(db, 'users', input.uid), {
+        banStatus: input.banStatus,
+        banUntil,
+        banReason: input.reason?.trim() || '',
+      });
+      return;
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, `users/${input.uid}`);
+      }
+      throw error;
+    }
   }
 
   const users = readStorage<UserProfile[]>(LS_USERS, []);
@@ -1287,38 +1471,45 @@ export async function adminHandleTopup(input: {
 }): Promise<void> {
   if (isFirebaseConfigured && db) {
     const topupRef = doc(db, 'topups', input.topupId);
-    await runTransaction(db, async (tx) => {
-      const topSnap = await tx.get(topupRef);
-      if (!topSnap.exists()) throw new Error('Không tìm thấy yêu cầu nạp tiền.');
-      const topData = topSnap.data();
-      if (topData.status !== 'pending') return;
+    try {
+      await runTransaction(db, async (tx) => {
+        const topSnap = await tx.get(topupRef);
+        if (!topSnap.exists()) throw new Error('Không tìm thấy yêu cầu nạp tiền.');
+        const topData = topSnap.data();
+        if (topData.status !== 'pending') return;
 
-      tx.update(topupRef, { status: input.action });
+        tx.update(topupRef, { status: input.action });
 
-      if (input.action === 'approved') {
-        const userRef = doc(db!, 'users', String(topData.userId));
-        const userSnap = await tx.get(userRef);
-        if (userSnap.exists()) {
-          const before = Number(userSnap.data().balance ?? 0);
-          const amt = Number(topData.amount ?? 0);
-          const after = before + amt;
-          tx.update(userRef, { balance: after });
-          tx.set(doc(collection(db!, 'balance_logs')), {
-            userId: String(topData.userId),
-            type: 'topup',
-            amount: amt,
-            balanceBefore: before,
-            balanceAfter: after,
-            description:
-              topData.method === 'zalo'
-                ? `Duyệt nạp qua Zalo (${topData.transferCode || ''})`
-                : `Duyệt nạp thẻ cào ${topData.telco || ''}`,
-            createdAt: serverTimestamp(),
-          });
+        if (input.action === 'approved') {
+          const userRef = doc(db!, 'users', String(topData.userId));
+          const userSnap = await tx.get(userRef);
+          if (userSnap.exists()) {
+            const before = Number(userSnap.data().balance ?? 0);
+            const amt = Number(topData.amount ?? 0);
+            const after = before + amt;
+            tx.update(userRef, { balance: after });
+            tx.set(doc(collection(db!, 'balance_logs')), {
+              userId: String(topData.userId),
+              type: 'topup',
+              amount: amt,
+              balanceBefore: before,
+              balanceAfter: after,
+              description:
+                topData.method === 'zalo'
+                  ? `Duyệt nạp qua Zalo (${topData.transferCode || ''})`
+                  : `Duyệt nạp thẻ cào ${topData.telco || ''}`,
+              createdAt: serverTimestamp(),
+            });
+          }
         }
+      });
+      return;
+    } catch (error: unknown) {
+      if (isPermissionDeniedError(error)) {
+        handleFirestoreError(error, OperationType.UPDATE, `topups/${input.topupId}`);
       }
-    });
-    return;
+      throw error;
+    }
   }
 
   const topups = readStorage<TopupRequest[]>(LS_TOPUPS, []);

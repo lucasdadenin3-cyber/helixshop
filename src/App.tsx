@@ -91,7 +91,7 @@ export default function App() {
     return () => {
       unsubDev();
     };
-  }, [isDev]);
+  }, [isDev, user?.uid]);
 
   useEffect(() => {
     if (!effectiveUser?.uid) {

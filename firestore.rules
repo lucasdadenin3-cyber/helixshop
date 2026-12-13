@@ -1,6 +1,24 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened Primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
     function isSignedIn() {
       return request.auth != null;
     }
@@ -9,44 +27,243 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == uid;
     }
 
-    // Hồ sơ người dùng: đọc/cập nhật cho chủ tài khoản hoặc phục vụ quản trị đã xác thực
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (request.auth.token.email == 'lucasdadenin3@gmail.com' && request.auth.token.email_verified == true) ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+      );
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserFields(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'balance', 'role', 'banStatus', 'createdAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'savedPassword',
+          'balance', 'role', 'banStatus', 'banUntil', 'banReason', 'createdAt'
+        ])
+        && isValidId(data.uid)
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 100
+        && (!('savedPassword' in data) || data.savedPassword == null || (data.savedPassword is string && data.savedPassword.size() <= 128))
+        && data.balance is number && data.balance >= 0 && data.balance <= 1000000000
+        && data.role in ['user', 'admin']
+        && data.banStatus in ['active', 'temp_1d', 'permanent']
+        && (!('banUntil' in data) || data.banUntil == null || (data.banUntil is string && data.banUntil.size() <= 64))
+        && (!('banReason' in data) || data.banReason == null || (data.banReason is string && data.banReason.size() <= 300))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidProductFields(data) {
+      return data.keys().hasAll([
+          'id', 'title', 'category', 'categoryLabel', 'game', 'specs',
+          'price', 'usesAccountPool', 'accountPool', 'manualStock', 'stock',
+          'image', 'isService', 'deliveryNote'
+        ])
+        && data.keys().hasOnly([
+          'id', 'title', 'category', 'categoryLabel', 'game', 'specs',
+          'price', 'originalPrice', 'usesAccountPool', 'accountPool',
+          'manualStock', 'stock', 'image', 'isService', 'fruitOptions', 'deliveryNote'
+        ])
+        && isValidId(data.id)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 240
+        && data.category in ['acc-tu-chon', 'acc-random', 'tui-mu', 'acc-roblox-random', 'trai-vinh-vien', 'gamepass', 'cay-thue']
+        && data.categoryLabel is string && data.categoryLabel.size() >= 1 && data.categoryLabel.size() <= 80
+        && data.game in ['Blox Fruits', 'Roblox']
+        && data.specs is string && data.specs.size() <= 400
+        && data.price is number && data.price > 0 && data.price <= 100000000
+        && (!('originalPrice' in data) || data.originalPrice == null || (data.originalPrice is number && data.originalPrice >= 0 && data.originalPrice <= 200000000))
+        && data.usesAccountPool is bool
+        && data.accountPool is list && data.accountPool.size() <= 500
+        && (data.accountPool.size() == 0 || (data.accountPool[0] is string && data.accountPool[0].size() <= 300))
+        && data.manualStock is number && data.manualStock >= 0 && data.manualStock <= 100000
+        && data.stock is number && data.stock >= 0 && data.stock <= 100000
+        && data.image is string && data.image.size() >= 1 && data.image.size() <= 500
+        && data.isService is bool
+        && (!('fruitOptions' in data) || data.fruitOptions == null || (data.fruitOptions is list && data.fruitOptions.size() <= 100))
+        && data.deliveryNote is string && data.deliveryNote.size() <= 500;
+    }
+
+    function isValidOrderFields(data) {
+      return data.keys().hasAll([
+          'userId', 'productId', 'productTitle', 'category',
+          'orderType', 'price', 'quantity', 'totalAmount',
+          'status', 'deliveredData', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'userEmail', 'productId', 'productTitle', 'category',
+          'orderType', 'price', 'quantity', 'totalAmount',
+          'status', 'deliveredData', 'serviceInput', 'createdAt'
+        ])
+        && isValidId(data.userId)
+        && (!('userEmail' in data) || data.userEmail == null || (data.userEmail is string && data.userEmail.size() <= 200))
+        && isValidId(data.productId)
+        && data.productTitle is string && data.productTitle.size() >= 1 && data.productTitle.size() <= 260
+        && data.category is string && data.category.size() >= 1 && data.category.size() <= 40
+        && data.orderType in ['account', 'service']
+        && data.price is number && data.price > 0 && data.price <= 100000000
+        && data.quantity is number && data.quantity >= 1 && data.quantity <= 100
+        && data.totalAmount is number && data.totalAmount > 0 && data.totalAmount <= 100000000
+        && data.status in ['completed', 'processing']
+        && data.deliveredData is string && data.deliveredData.size() >= 1 && data.deliveredData.size() <= 600
+        && (!('serviceInput' in data) || data.serviceInput == null || (data.serviceInput is string && data.serviceInput.size() <= 500))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBalanceLogFields(data) {
+      return data.keys().hasAll([
+          'userId', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'description', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'description', 'createdAt'
+        ])
+        && isValidId(data.userId)
+        && data.type in ['topup', 'purchase', 'admin_adjust']
+        && data.amount is number && data.amount >= -100000000 && data.amount <= 100000000
+        && data.balanceBefore is number && data.balanceBefore >= 0 && data.balanceBefore <= 1000000000
+        && data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 1000000000
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 300
+        && data.createdAt is timestamp;
+    }
+
+    function isValidTopupFields(data) {
+      return data.keys().hasAll(['userId', 'method', 'amount', 'status', 'createdAt'])
+        && data.keys().hasOnly([
+          'userId', 'userEmail', 'method', 'amount', 'status',
+          'transferCode', 'note', 'telco', 'cardSerial', 'cardPin', 'createdAt'
+        ])
+        && isValidId(data.userId)
+        && (!('userEmail' in data) || data.userEmail == null || (data.userEmail is string && data.userEmail.size() <= 200))
+        && data.method in ['zalo', 'card']
+        && data.amount is number && data.amount >= 10000 && data.amount <= 100000000
+        && data.status in ['pending', 'approved', 'rejected']
+        && (!('transferCode' in data) || data.transferCode == null || (data.transferCode is string && data.transferCode.size() <= 40))
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 300))
+        && (!('telco' in data) || data.telco == null || (data.telco is string && data.telco.size() <= 40))
+        && (!('cardSerial' in data) || data.cardSerial == null || (data.cardSerial is string && data.cardSerial.size() <= 60))
+        && (!('cardPin' in data) || data.cardPin == null || (data.cardPin is string && data.cardPin.size() <= 60))
+        && data.createdAt is timestamp;
+    }
+
+    // 4. Collection Rules
+    match /test/{docId} {
+      allow get: if isValidId(docId) && docId == 'connection';
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+    }
+
+    match /app_meta/{metaId} {
+      allow get: if isValidId(metaId);
+      allow create, update: if isValidId(metaId)
+        && isAdmin()
+        && incoming().keys().hasAll(['seeded'])
+        && incoming().keys().hasOnly(['seeded', 'seededAt'])
+        && incoming().seeded is bool;
+    }
+
     match /users/{uid} {
-      allow read: if isSignedIn();
-      allow create: if isOwner(uid)
-                    && request.resource.data.uid == uid
-                    && request.resource.data.balance == 0
-                    && request.resource.data.role == 'user';
-      allow update: if isSignedIn();
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(uid)
+        && isValidUserFields(incoming())
+        && incoming().uid == uid
+        && incoming().createdAt == request.time
+        && (
+          (isOwner(uid)
+            && incoming().balance == 0
+            && incoming().role == 'user'
+            && incoming().banStatus == 'active'
+            && (!('banUntil' in incoming()) || incoming().banUntil == null))
+          || isAdmin()
+        );
+      allow update: if isValidId(uid)
+        && isValidUserFields(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && (
+          isAdmin()
+          || (isOwner(uid)
+              && incoming().role == existing().role
+              && incoming().banStatus == existing().banStatus
+              && (
+                (incoming().diff(existing()).affectedKeys().hasOnly(['savedPassword', 'displayName'])
+                  && incoming().balance == existing().balance)
+                || (incoming().diff(existing()).affectedKeys().hasOnly(['balance'])
+                    && existing().banStatus == 'active'
+                    && incoming().balance < existing().balance
+                    && incoming().balance >= 0)
+              ))
+        );
     }
 
-    // Danh mục sản phẩm Blox Fruits: đọc công khai, cập nhật tồn kho / quản trị
     match /products/{productId} {
-      allow read: if true;
-      allow create, update, delete: if isSignedIn();
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create: if isValidId(productId)
+        && isAdmin()
+        && isValidProductFields(incoming())
+        && incoming().id == productId;
+      allow update: if isValidId(productId)
+        && isValidProductFields(incoming())
+        && incoming().id == existing().id
+        && (
+          isAdmin()
+          || (isSignedIn()
+              && incoming().diff(existing()).affectedKeys().hasOnly(['accountPool', 'manualStock', 'stock'])
+              && incoming().price == existing().price
+              && incoming().stock == existing().stock - 1
+              && incoming().stock >= 0
+              && incoming().accountPool.size() <= existing().accountPool.size())
+        );
+      allow delete: if isValidId(productId) && isAdmin();
     }
 
-    // Đơn hàng
     match /orders/{orderId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn()
-                    && request.resource.data.userId == request.auth.uid
-                    && request.resource.data.totalAmount > 0;
+      allow get: if isValidId(orderId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(orderId)
+        && isSignedIn()
+        && isValidOrderFields(incoming())
+        && (incoming().userId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(orderId)
+        && isAdmin()
+        && isValidOrderFields(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt;
     }
 
-    // Biến động số dư
     match /balance_logs/{logId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn();
+      allow get: if isValidId(logId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(logId)
+        && isSignedIn()
+        && isValidBalanceLogFields(incoming())
+        && incoming().createdAt == request.time
+        && (
+          isAdmin()
+          || (incoming().userId == request.auth.uid && incoming().type == 'purchase' && incoming().amount < 0)
+        );
     }
 
-    // Yêu cầu nạp tiền
     match /topups/{topupId} {
-      allow read: if isSignedIn();
-      allow create: if isSignedIn()
-                    && request.resource.data.userId == request.auth.uid
-                    && request.resource.data.status == 'pending'
-                    && request.resource.data.amount >= 10000;
-      allow update: if isSignedIn();
+      allow get: if isValidId(topupId) && isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+      allow create: if isValidId(topupId)
+        && isSignedIn()
+        && isValidTopupFields(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(topupId)
+        && isAdmin()
+        && isValidTopupFields(incoming())
+        && existing().status == 'pending'
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+        && incoming().status in ['approved', 'rejected'];
     }
   }
 }
