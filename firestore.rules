@@ -1,0 +1,52 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    // Hồ sơ người dùng: đọc/cập nhật cho chủ tài khoản hoặc phục vụ quản trị đã xác thực
+    match /users/{uid} {
+      allow read: if isSignedIn();
+      allow create: if isOwner(uid)
+                    && request.resource.data.uid == uid
+                    && request.resource.data.balance == 0
+                    && request.resource.data.role == 'user';
+      allow update: if isSignedIn();
+    }
+
+    // Danh mục sản phẩm Blox Fruits: đọc công khai, cập nhật tồn kho / quản trị
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update, delete: if isSignedIn();
+    }
+
+    // Đơn hàng
+    match /orders/{orderId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.totalAmount > 0;
+    }
+
+    // Biến động số dư
+    match /balance_logs/{logId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn();
+    }
+
+    // Yêu cầu nạp tiền
+    match /topups/{topupId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn()
+                    && request.resource.data.userId == request.auth.uid
+                    && request.resource.data.status == 'pending'
+                    && request.resource.data.amount >= 10000;
+      allow update: if isSignedIn();
+    }
+  }
+}

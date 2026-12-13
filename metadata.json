@@ -1,0 +1,6 @@
+{
+  "name": "Helix Shop",
+  "description": "Cửa hàng tài khoản Blox Fruits, túi mù, acc random, trái ác quỷ vĩnh viễn và dịch vụ cày thuê Blox Fruits.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
